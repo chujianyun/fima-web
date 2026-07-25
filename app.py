@@ -8,6 +8,8 @@ import os
 import hashlib
 import secrets
 import sqlite3
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -66,6 +68,9 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 SESSION_COOKIE = "fima_session"
 SESSION_MAX_AGE = 60 * 60 * 24
+CLI_LOGIN_MAX_AGE = 5 * 60
+cli_logins = {}
+cli_logins_lock = threading.Lock()
 
 STATUS_LABELS = {
     "draft": "草稿", "submitted": "待主管审核", "manager_approved": "待财务审核",
@@ -117,7 +122,7 @@ def expense_dict(conn, row):
     return item
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "Fima/1.1.0"
+    server_version = "Fima/1.2.0"
 
     def log_message(self, fmt, *args):
         print(f"[{now()}] {self.address_string()} {fmt % args}")
@@ -187,10 +192,28 @@ class Handler(BaseHTTPRequestHandler):
     def session_cookie(self, token, max_age=SESSION_MAX_AGE):
         return f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
 
+    def clear_expired_cli_logins(self):
+        expired = [login_id for login_id, login in cli_logins.items() if login["expires_at"] <= time.time()]
+        for login_id in expired:
+            del cli_logins[login_id]
+
     def do_GET(self):
         p = urlparse(self.path)
         if p.path == "/": return self.serve_file(ROOT / "static" / "index.html")
-        if p.path == "/api/health": return self.send_json({"ok": True, "version": "1.1.0"})
+        if p.path == "/api/health": return self.send_json({"ok": True, "version": "1.2.0"})
+        if p.path.startswith("/api/cli-login/"):
+            login_id = p.path.removeprefix("/api/cli-login/").strip("/")
+            poll_token = parse_qs(p.query).get("token", [""])[0]
+            with cli_logins_lock:
+                self.clear_expired_cli_logins()
+                login = cli_logins.get(login_id)
+                if not login or not secrets.compare_digest(poll_token, login["poll_token"]):
+                    return self.send_json({"error": "CLI 登录请求无效或已过期"}, 404)
+                if "cookie" not in login:
+                    return self.send_json({"status": "pending"})
+                result = {"status": "complete", "cookie": login["cookie"], "username": login["username"]}
+                del cli_logins[login_id]
+                return self.send_json(result)
         if p.path == "/api/me":
             user = self.require_auth()
             return self.send_json({"username": user["username"], "display_name": user["display_name"] or user["username"]}) if user else None
@@ -214,6 +237,33 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         p = urlparse(self.path).path
+        if p == "/api/cli-login":
+            with cli_logins_lock:
+                self.clear_expired_cli_logins()
+                login_id = secrets.token_urlsafe(16)
+                cli_logins[login_id] = {
+                    "browser_token": secrets.token_urlsafe(32),
+                    "poll_token": secrets.token_urlsafe(32),
+                    "expires_at": time.time() + CLI_LOGIN_MAX_AGE,
+                }
+                login = cli_logins[login_id]
+            return self.send_json({"id": login_id, "browser_token": login["browser_token"], "poll_token": login["poll_token"]})
+        if p.startswith("/api/cli-login/") and p.endswith("/complete"):
+            login_id = p.removeprefix("/api/cli-login/").removesuffix("/complete").strip("/")
+            try: browser_token = self.read_json().get("browser_token", "")
+            except (ValueError, KeyError): browser_token = ""
+            user = self.current_user()
+            cookie = SimpleCookie(self.headers.get("Cookie", "")).get(SESSION_COOKIE)
+            with cli_logins_lock:
+                self.clear_expired_cli_logins()
+                login = cli_logins.get(login_id)
+                if not login or not secrets.compare_digest(browser_token, login["browser_token"]):
+                    return self.send_json({"error": "浏览器登录请求无效或已过期"}, 404)
+                if not user or not cookie:
+                    return self.send_json({"error": "请先在网页完成登录"}, 401)
+                login["cookie"] = f"{SESSION_COOKIE}={cookie.value}"
+                login["username"] = user["username"]
+            return self.send_json({"ok": True})
         if p == "/api/login":
             try:
                 data = self.read_json()
